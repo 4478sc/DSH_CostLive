@@ -1,0 +1,176 @@
+name: packages
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build four archives
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Tests, README parity and i18n
+        run: |
+          npm test
+          npm run check:readme
+          npm run check:i18n
+      - name: Build the four install packages
+        run: node tools/build-packages.mjs --all --out dist
+      - name: Bounded loopback smoke with synthetic data
+        run: node tools/smoke-loopback.mjs --root . --timeout 90
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-cost-live-windows-x64
+          path: dist/dsh-cost-live-*-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-cost-live-linux-x64
+          path: dist/dsh-cost-live-*-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-cost-live-mode3-windows-host-linux-vm
+          path: dist/dsh-cost-live-*-mode3-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-cost-live-mode4-linux-host-windows-vm
+          path: dist/dsh-cost-live-*-mode4-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  verify-linux:
+    name: Linux native unpack and entry
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-cost-live-linux-x64
+          path: ${{ runner.temp }}/artifacts/linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-cost-live-mode3-windows-host-linux-vm
+          path: ${{ runner.temp }}/artifacts/mode3
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-cost-live-mode4-linux-host-windows-vm
+          path: ${{ runner.temp }}/artifacts/mode4
+      - name: Native unpack, launcher, snapshot round-trip and loopback smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/space path"
+          mkdir -p "$root"
+          tar -xzf "$RUNNER_TEMP"/artifacts/linux/*.tar.gz -C "$root"
+          pkg="$(find "$root" -maxdepth 1 -type d -name 'dsh-cost-live-*-linux-x64' | head -n 1)"
+          test -n "$pkg"
+          cd "$pkg"
+          node tools/make-demo-home.mjs demo-home
+          ./start-live.sh --once --home demo-home --out out/smoke.html --no-open
+          test -s out/smoke.html
+          node tools/smoke-loopback.mjs --timeout 90
+          if find . -name '.credentials*' -o -name '*.dshsnap' -o -name 'billing.local.json' | grep -q .; then
+            echo 'forbidden file in package' >&2
+            exit 1
+          fi
+
+      - name: Cross-platform archives contain both payloads and the manual snapshot path works
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/cross path"
+          mkdir -p "$root/mode3" "$root/mode4"
+          tar -xzf "$RUNNER_TEMP"/artifacts/mode3/*.tar.gz -C "$root/mode3"
+          tar -xzf "$RUNNER_TEMP"/artifacts/mode4/*.tar.gz -C "$root/mode4"
+          for mode in mode3 mode4; do
+            cross="$(find "$root/$mode" -maxdepth 1 -type d -name "dsh-cost-live-*-$mode-*" | head -n 1)"
+            test -n "$cross"
+            test -x "$cross/linux/start-live.sh"
+            test -f "$cross/windows/start-live.cmd"
+            cd "$cross/linux"
+            node tools/make-demo-home.mjs demo-home
+            ./start-live.sh --once --home demo-home --out out/entry.html --no-open
+            test -s out/entry.html
+            ./export-snapshot.sh --home demo-home --out vm.dshsnap
+            cd "$cross/windows"
+            node tools/import-dsh-snapshot.mjs --in ../linux/vm.dshsnap --home ./vm-mirror
+            node bin/dsh-cost-live.mjs --home ./vm-mirror --once --out out/mirror.html --no-open
+            test -s out/mirror.html
+          done
+
+  verify-windows:
+    name: Windows native unpack and entry
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-cost-live-windows-x64
+          path: ${{ runner.temp }}/artifacts/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-cost-live-mode3-windows-host-linux-vm
+          path: ${{ runner.temp }}/artifacts/mode3
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-cost-live-mode4-linux-host-windows-vm
+          path: ${{ runner.temp }}/artifacts/mode4
+      - name: Native unpack, .cmd launcher, snapshot round-trip and loopback smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'space path'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Expand-Archive -LiteralPath (Get-ChildItem "$env:RUNNER_TEMP/artifacts/windows/*.zip").FullName -DestinationPath $root -Force
+          $pkg = Get-ChildItem $root -Directory | Where-Object { $_.Name -like '*windows-x64' } | Select-Object -First 1
+          Set-Location $pkg.FullName
+          node tools/make-demo-home.mjs demo-home
+          $q = [char]34
+          $line = $q + (Join-Path $pkg.FullName 'start-live.cmd') + $q + ' --once --home demo-home --out out\smoke.html --no-open'
+          & cmd.exe /c $line
+          if ($LASTEXITCODE -ne 0) { throw "start-live.cmd exited $LASTEXITCODE" }
+          if (-not (Test-Path 'out/smoke.html')) { throw 'launcher produced no HTML' }
+          node tools/smoke-loopback.mjs --timeout 90
+
+      - name: Cross-platform archive and snapshot tools on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'cross path'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          foreach ($mode in @('mode3', 'mode4')) {
+            $artifact = Get-ChildItem "$env:RUNNER_TEMP/artifacts/$mode/*.tar.gz" | Select-Object -First 1
+            $target = Join-Path $root $mode
+            New-Item -ItemType Directory -Force $target | Out-Null
+            # Windows ships bsdtar; Expand-Archive cannot read tar.gz.
+            tar -xzf $artifact.FullName -C $target
+            $cross = Get-ChildItem $target -Directory | Where-Object { $_.Name -like "*-$mode-*" } | Select-Object -First 1
+            if ($null -eq $cross) { throw "no $mode folder after extraction" }
+            Set-Location (Join-Path $cross.FullName 'linux')
+            node tools/make-demo-home.mjs demo-home
+            node tools/pack-dsh-snapshot.mjs --home demo-home --out vm.dshsnap
+            Set-Location (Join-Path $cross.FullName 'windows')
+            node tools/import-dsh-snapshot.mjs --in ../linux/vm.dshsnap --home ./vm-mirror
+            node bin/dsh-cost-live.mjs --home ./vm-mirror --once --out out/mirror.html --no-open
+            if (-not (Test-Path 'out/mirror.html')) { throw "$mode mirror snapshot produced no HTML" }
+          }

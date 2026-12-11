@@ -114,6 +114,10 @@ On Windows you can also double-click:
 
 > macOS / Linux: same commands, replace the `.cmd` files with `node bin/dsh-cost-live.mjs`.
 
+## Install packages and the four topologies
+
+CI builds four archives for setups that should not start from a source checkout: Windows only, Linux only, and two cross-platform packages for a Windows host plus a Linux VM, with the single backend and dataset on either Windows or the Linux VM. Every archive ships launchers, examples and install notes; Node.js 22.15+ is still a prerequisite, and the package never changes a firewall, service or scheduled task. See [docs/INSTALL.md](docs/INSTALL.md) for data ownership, the cross-machine SSH tunnel, manual snapshot collection and troubleshooting (Chinese: [docs/INSTALL.zh.md](docs/INSTALL.zh.md)).
+
 ---
 
 ## Three run modes
@@ -598,7 +602,9 @@ npm test
 | `provider-pricing.test.mjs` | 22 | Full AICodeMirror transcription (30 models / 43 tiers), four factors, provider isolation, 272K/200K and cache-bucket boundaries, ambiguous overlap, no double booking, price pages/links/static companions/escaping |
 | `deepseek-tariff.test.mjs` | 8 | Official CNY two-tier rates, alias resolution, peak boundaries and holidays, cache read/write billing, opencode official basis untouched |
 | `deepseek-page.test.mjs` | 9 | One DeepSeek page (`/pricing/deepseek-account`), legacy `deepseek` 302 keeping `lang`, page numbers from the same source as billing, official source and actual holiday coverage, static companion plus forwarding stub, zh/en rendering |
-| **Total (`npm test`)** | **175** | |
+| `snapshot.test.mjs` | 5 | Snapshot export/import round-trip, newer files kept, path traversal refused, dry-run, output overwrite guard |
+| `packaging.test.mjs` | 4 | Package allowlist, launcher line endings, token/local-path scan, session and credential exclusion |
+| **Total (`npm test`)** | **184** | |
 
 `npm run test:ps` adds 45 Windows-targeted regression cases: windowless start (GUI host + CREATE_NO_WINDOW),
 argument quoting with spaces and quotes, the single-instance mutex, the offline retry ramp, the VBS entry point and
@@ -657,6 +663,7 @@ More troubleshooting in [`LIVE.md`](LIVE.md).
 | Document | Content |
 |---|---|
 | [`LIVE.md`](LIVE.md) | Live dashboard: three modes, page behaviour, API, every flag, troubleshooting, security |
+| [`docs/INSTALL.md`](docs/INSTALL.md) | Four install packages and topologies: setup, data ownership, SSH tunnel, snapshot collection, upgrade/uninstall, troubleshooting |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Data flow, module responsibilities, invariants, extension points |
 | [`docs/DSH-TOKEN-ACCOUNTING.md`](docs/DSH-TOKEN-ACCOUNTING.md) | How DSH counts tokens (events, projections, replacement/retry rules) |
 | [`docs/compaction-usage.md`](docs/compaction-usage.md) | Why compaction usage is billed separately, the fold rules, the gap against the official projection, and how to avoid double counting |

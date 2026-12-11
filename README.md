@@ -110,6 +110,10 @@ Windows 上也可以直接双击：
 
 > macOS / Linux：命令相同，`.cmd` 换成 `node bin/dsh-cost-live.mjs` 即可。
 
+## 安装包与四种部署方式
+
+不想从源码启动时，CI 会构建四个安装包：Windows 单机、Linux 单机，以及两个跨平台包（Windows 宿主机 + Linux 虚拟机，分别以 Windows 或 Linux 虚拟机作为唯一后端）。每包都带启动器、示例和安装说明；Node.js 22.15+ 仍需自行安装，安装包不会改动防火墙、系统服务或计划任务。四种拓扑的数据归属、跨机 SSH 隧道、手动快照汇集与排障见 [docs/INSTALL.zh.md](docs/INSTALL.zh.md)（English: [docs/INSTALL.md](docs/INSTALL.md)）。
+
 ---
 
 ## 三种运行模式
@@ -532,7 +536,9 @@ npm test
 | `provider-pricing.test.mjs` | 22 | AICodeMirror 30 模型 / 43 档位全量核对、四组倍率、提供方隔离、272K/200K 与缓存桶边界、重叠待确认、不重复记账、价格页/链接/静态配套页/转义 |
 | `deepseek-tariff.test.mjs` | 8 | 官方 CNY 两档价、别名归一、峰谷边界与节假日、缓存读写计费、opencode 官方口径不被覆盖 |
 | `deepseek-page.test.mjs` | 9 | 唯一 DeepSeek 价格页（`/pricing/deepseek-account`）、旧 `deepseek` 302 保留 `lang`、页内数字与计费同源、官方来源与 holidays 实际覆盖、静态配套页与转发桩、中英渲染 |
-| **合计（`npm test`）** | **175** | |
+| `snapshot.test.mjs` | 5 | 快照导出/导入往返、较新文件不被覆盖、路径穿越拒绝、dry-run、输出文件保护 |
+| `packaging.test.mjs` | 4 | 安装包允许清单、启动器行尾、令牌/本地路径扫描、会话与凭据排除 |
+| **合计（`npm test`）** | **184** | |
 
 `npm run test:ps` 另有 45 项 Windows 定向回归测试：无窗口启动（GUI 宿主 + CREATE_NO_WINDOW）、含空格/引号参数的
 引号化、单实例 mutex、离线退避序列、VBS 入口与错误文案，见 [docs/host-sync-windowless.md](docs/host-sync-windowless.md)。
@@ -586,6 +592,7 @@ Node 22 的测试进程隔离开关仍叫 `--experimental-test-isolation`，所�
 | 文档 | 内容 |
 |---|---|
 | [`LIVE.md`](LIVE.md) | 实时面板：三种模式、页面行为、API、全部参数、排障、安全 |
+| [`docs/INSTALL.zh.md`](docs/INSTALL.zh.md) | 四种安装包与拓扑：安装、数据归属、SSH 隧道、快照汇集、升级/卸载、排障 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 数据流、模块职责、关键不变量、扩展点 |
 | [`docs/DSH-TOKEN-ACCOUNTING.md`](docs/DSH-TOKEN-ACCOUNTING.md) | DSH 如何统计 token（事件、投影、替换/重试规则） |
 | [`docs/compaction-usage.md`](docs/compaction-usage.md) | 压缩（compaction）用量为何单独计费、折叠规则、与官方投影的差额、避免重复计数 |

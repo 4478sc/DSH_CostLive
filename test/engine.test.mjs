@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { analyzeEvents, usageFromEvent } from '../src/engine.mjs';
-import { normalizePricing, normalizeUsdPricing } from '../src/pricing.mjs';
+import { DEFAULT_USD_PRICING_PATH, loadUsdPricing, normalizePricing, normalizeUsdPricing } from '../src/pricing.mjs';
 import { averageTokenPrice } from '../src/money.mjs';
 
 const PRICING = normalizePricing({
@@ -98,6 +98,31 @@ test('the USD table only prices the providers it lists', () => {
   assert.equal(result.byModel[0].priced, false);
   assert.equal(result.totals.costMicroUsd, 0);
   assert.deepEqual(result.unpricedModels, ['gpt-6.1-sol']);
+});
+
+test('gpt-6.3-astra bills exactly like gpt-6.2-astra and never leaves the codex routes', () => {
+  const shipped = loadUsdPricing(DEFAULT_USD_PRICING_PATH);
+  const sample = usage(1000, 100, 200, 300);
+  const run = (provider, model) => {
+    seq = 0;
+    return analyzeEvents([event('model/selection', { provider, model }), assistantMessage(sample, 1, 1)], PRICING, shipped);
+  };
+  const older = run('codex', 'gpt-6.2-astra');
+  const newer = run('codex', 'gpt-6.3-astra');
+  assert.equal(newer.byModel[0].priceKey, 'usd-gpt-6.3-astra');
+  assert.equal(newer.byModel[0].priced, true);
+  assert.deepEqual(newer.unpricedModels, []);
+  assert.equal(newer.totals.costMicroCny, 0, 'a codex row never spills into CNY');
+  assert.equal(newer.totals.costMicroUsd, older.totals.costMicroUsd);
+  assert.equal(newer.totals.costMicroUsd, 1000 * 8 + 100 * 40 + 200 * 0.4 + 300 * 10);
+  // The USD table is scoped to codex/openai/host-codex: another route with the
+  // same model id stays unpriced instead of borrowing the codex rate.
+  for (const provider of ['aicodemirror1', 'anthropic', 'some-codex-reseller']) {
+    const other = run(provider, 'gpt-6.3-astra');
+    assert.equal(other.byModel[0].priced, false, provider + ' must not be priced from the codex USD table');
+    assert.equal(other.totals.costMicroUsd, 0);
+    assert.deepEqual(other.unpricedModels, ['gpt-6.3-astra']);
+  }
 });
 
 test('USD-priced rows join the USD token-price average', () => {

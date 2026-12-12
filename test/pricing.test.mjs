@@ -6,6 +6,7 @@ import {
   DEFAULT_USD_PRICING_PATH,
   costCny,
   costMicroCny,
+  costMicroUsd,
   describePeakHours,
   formatCny,
   isPeak,
@@ -138,6 +139,33 @@ test('the shipped USD table prices the GPT-6.2 rows and leaves unverified varian
   }
   // Adding USD rows must not make them resolvable from the CNY table.
   assert.equal(resolvePrice('gpt-6.2-sol', loadPricing(DEFAULT_PRICING_PATH)), null);
+});
+
+test('gpt-6.3-astra copies the gpt-6.2-astra standard rates in USD', () => {
+  const usd = loadUsdPricing(DEFAULT_USD_PRICING_PATH);
+  const rates = (id) => {
+    const price = usd.models[id];
+    return [price.input, price.output, price.cacheWrite, price.cacheRead];
+  };
+  // Owner-specified same price: every bucket of the new row equals the 6.2 row.
+  assert.deepEqual(rates('gpt-6.3-astra'), [8, 40, 10, 0.4]);
+  assert.deepEqual(rates('gpt-6.3-astra'), rates('gpt-6.2-astra'));
+  // A synthetic four-bucket sample bills at the four copied rates, with no extra tier.
+  const sample = { uncachedInputTokens: 1000, outputTokens: 100, cacheWriteTokens: 300, cacheReadTokens: 200 };
+  assert.equal(costMicroUsd(sample, usd.models['gpt-6.3-astra']), 1000 * 8 + 100 * 40 + 300 * 10 + 200 * 0.4);
+  assert.equal(costMicroUsd(sample, usd.models['gpt-6.3-astra']), costMicroUsd(sample, usd.models['gpt-6.2-astra']));
+  // No long tier is modelled for either Astra row: on both sides of 272K the prompt stays flat.
+  for (const input of [272000, 272001, 400000]) {
+    const buckets = { uncachedInputTokens: input, outputTokens: 10, cacheWriteTokens: 0, cacheReadTokens: 0 };
+    assert.equal(costMicroUsd(buckets, usd.models['gpt-6.3-astra']), input * 8 + 10 * 40, 'input=' + input);
+  }
+  // The new row is reachable through prefix and date stripping, and unknown siblings stay unpriced.
+  assert.equal(resolveUsdPrice('openai/gpt-6.3-astra-20261201', usd)?.key, 'gpt-6.3-astra');
+  for (const id of ['gpt-6.3-astra-pro', 'gpt-6.3-terra']) {
+    assert.equal(resolveUsdPrice(id, usd), null, id);
+  }
+  // The CNY table stays untouched: a USD row must never become a local price.
+  assert.equal(resolvePrice('gpt-6.3-astra', loadPricing(DEFAULT_PRICING_PATH)), null);
 });
 
 test('a two-tier price picks its tier from the sample clock', () => {

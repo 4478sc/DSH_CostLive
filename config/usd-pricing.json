@@ -1,8 +1,8 @@
 {
   "currency": "USD",
   "unitTokens": 1000000,
-  "_source": "OpenAI API list prices (USD per 1M tokens), from the OpenRouter model catalog 2026-11-11; the gpt-6.2 rows were re-verified on 2026-11-19 against the OpenRouter OpenAI standard endpoint and the public AICodeMirror model-pricing API, which agree row for row",
-  "_note": "Long-context surcharge above 272k prompt tokens (2x input / 1.5x output on the official page) is not modelled. The gpt-6.2 rows therefore quote only their standard (<=272k) rates; their >272k rows (gpt-6.2-sol 4/15/5/0.2, gpt-6.2-astra 16/60/20/0.8) are deliberately left out of this document instead of being folded into one blended number. openai / host-codex are the same Codex service and are priced and grouped with codex.",
+  "_source": "OpenAI API list prices (USD per 1M tokens), from the OpenRouter model catalog 2026-11-11; the gpt-6.2 rows were re-verified on 2026-11-19 against the OpenRouter OpenAI standard endpoint and the public AICodeMirror model-pricing API, which agree row for row. The gpt-6.3-astra row is not part of that cross-check: its four rates were set by the project owner to equal gpt-6.2-astra, so the row is a same-price copy rather than an independently verified published list price",
+  "_note": "Long-context surcharge above 272k prompt tokens (2x input / 1.5x output on the official page) is not modelled. The gpt-6.2 rows therefore quote only their standard (<=272k) rates; their >272k rows (gpt-6.2-sol 4/15/5/0.2, gpt-6.2-astra 16/60/20/0.8) are deliberately left out of this document instead of being folded into one blended number. openai / host-codex are the same Codex service and are priced and grouped with codex. gpt-6.3-astra repeats the gpt-6.2-astra standard rates (8/40/10/0.4) with no long tier of its own, because the owner asked for both Astra rows to be priced identically; it is a user-specified copy, not a separately published official quote.",
   "providers": [
     "codex",
     "openai",
@@ -22,6 +22,12 @@
       "cacheRead": 0.1
     },
     "gpt-6.2-astra": {
+      "input": 8,
+      "output": 40,
+      "cacheWrite": 10,
+      "cacheRead": 0.4
+    },
+    "gpt-6.3-astra": {
       "input": 8,
       "output": 40,
       "cacheWrite": 10,

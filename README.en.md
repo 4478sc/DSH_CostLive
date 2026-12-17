@@ -471,6 +471,7 @@ Some providers are billed from the OpenAI API list price in USD, for example `co
 | `gpt-6.1-sol` | 2 | 10 | 2.5 | 0.1 |
 | `gpt-6.2-sol` | 2 | 10 | 2.5 | 0.1 |
 | `gpt-6.2-astra` | 8 | 40 | 10 | 0.4 |
+| `gpt-6.3-astra` | 8 | 40 | 10 | 0.4 |
 | `gpt-6-luna` | 0.1 | 0.5 | 0.125 | 0.01 |
 
 - `providers` lists the providers covered by this table; matching rows record USD only (`costMicroCny` stays 0)
@@ -483,6 +484,9 @@ Some providers are billed from the OpenAI API list price in USD, for example `co
   a request above the threshold is billed low.
 - Source: the OpenRouter model catalog (2026-11-11); both `gpt-6.2` rows were re-verified on 2026-11-19 against
   the OpenRouter OpenAI standard endpoint and the public AICodeMirror `model-pricing` API, field for field.
+- `gpt-6.3-astra` carries the same four rates as `gpt-6.2-astra` (8 / 40 / 10 / 0.4) because the project
+  owner specified identical pricing; it keeps the standard tier only, has no long tier of its own, and is a
+  user-specified copy that was not independently verified against an official price list.
 - Custom table: `--usd my-usd-pricing.json`; a missing file simply means "no USD table" and is not an error.
 
 ---

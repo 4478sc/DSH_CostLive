@@ -406,6 +406,7 @@ cost = (未缓存输入 × input + 输出 × output + 缓存写 × cacheWrite + 
 | `gpt-6.1-sol` | 2 | 10 | 2.5 | 0.1 |
 | `gpt-6.2-sol` | 2 | 10 | 2.5 | 0.1 |
 | `gpt-6.2-astra` | 8 | 40 | 10 | 0.4 |
+| `gpt-6.3-astra` | 8 | 40 | 10 | 0.4 |
 | `gpt-6-luna` | 0.1 | 0.5 | 0.125 | 0.01 |
 
 - `providers` 列出哪些提供方走这张表；命中的行只记美元（`costMicroCny` 保持 0），
@@ -417,6 +418,8 @@ cost = (未缓存输入 × input + 输出 × output + 缓存写 × cacheWrite + 
   `gpt-6.2-astra` 16 / 60 / 20 / 0.8）不并入单一行，超长请求会按标准档少算。
 - 出处：OpenRouter 模型目录（2026-11-11）；`gpt-6.2` 两行于 2026-11-19 用 OpenRouter 的 OpenAI
   标准端点与 AICodeMirror 公开 `model-pricing` API 双向核对，逐个字段一致。
+- `gpt-6.3-astra` 的四项费率由仓库所有者指定与 `gpt-6.2-astra` 同价（8 / 40 / 10 / 0.4），
+  只取标准档、不设长档；这一行属于用户指定同价，没有独立核对官方价目，不要当作公开列表价引用。
 - 自定义：`--usd my-usd-pricing.json`；文件不存在时视为「没有美元价表」，不会报错。
 
 ---

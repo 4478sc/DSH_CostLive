@@ -32,6 +32,9 @@
   var SERVER_URL = typeof CONFIG.serverUrl === 'string' && CONFIG.serverUrl ? CONFIG.serverUrl : null;
   var STORE = 'dsh-cost-live:v1:';
   var MAX_STALE = 2;
+  var REFRESH_TIMEOUT_MS = 15000;
+  var RETRY_STEP_MS = 1500;
+  var MAX_RETRY_MS = 10000;
 
   var state = {
     paused: false,
@@ -54,12 +57,54 @@
     range: 'all',
     view: 'session',
     lastView: null,
+    version: null,
+    versionLocale: null,
+    refreshing: false,
+    serverStale: false,
+    warming: false,
+    errorKind: null,
+    errorDetail: null,
+    deferred: false,
+    controller: null,
   };
 
   var dock = null;
   var ui = {};
 
   /* ------------------------------------------------------------------ utils */
+
+  function currentLocale() {
+    return CONFIG.locale === 'en' ? 'en' : 'zh';
+  }
+
+  function retryDelay(fails) {
+    return Math.min(MAX_RETRY_MS, RETRY_STEP_MS * Math.max(1, fails));
+  }
+
+  function abortInflight() {
+    var controller = state.controller;
+    state.controller = null;
+    if (controller) {
+      try {
+        controller.abort();
+      } catch (error) {
+        /* already settled */
+      }
+    }
+  }
+
+  function httpError(status) {
+    var error = new Error('HTTP ' + status);
+    error.__liveKind = 'http';
+    error.__liveStatus = status;
+    return error;
+  }
+
+  function protocolError(messageKey) {
+    var error = new Error(tr(messageKey));
+    error.__liveKind = 'protocol';
+    return error;
+  }
 
   function pad2(value) {
     return value < 10 ? '0' + value : String(value);
@@ -346,7 +391,10 @@
   function statusOf() {
     if (state.busy) return { key: 'loading', label: tr('client.loading') };
     if (state.paused) return { key: state.autoPausedForStale ? 'stale' : 'paused', label: tr('client.paused') };
+    if (state.warming) return { key: 'loading', label: tr('client.warming') };
     if (state.error) return { key: 'error', label: tr('client.error') };
+    if (state.refreshing) return { key: 'loading', label: tr('client.refreshing') };
+    if (state.serverStale) return { key: 'stale', label: tr('client.stale') };
     if (MODE === 'file') return AUTO_RELOAD ? { key: 'file', label: tr('client.autoReload') } : { key: 'static', label: tr('client.static') };
     return { key: 'live', label: tr('client.live') };
   }
@@ -371,7 +419,16 @@
     if (MODE === 'http') {
       if (state.paused) ui.sub.textContent = tr('client.sub.paused');
       else if (state.busy) ui.sub.textContent = tr('client.sub.busy');
-      else if (state.error) ui.sub.textContent = tr('client.sub.error', { count: state.fails });
+      else if (state.warming) ui.sub.textContent = tr('client.sub.warming');
+      else if (state.error) {
+        if (state.errorKind === 'timeout') ui.sub.textContent = tr('client.sub.timeout', { count: state.fails });
+        else if (state.errorKind === 'network') ui.sub.textContent = tr('client.sub.networkError', { count: state.fails });
+        else if (state.errorKind === 'http') ui.sub.textContent = tr('client.sub.httpError', { count: state.fails });
+        else ui.sub.textContent = tr('client.sub.error', { count: state.fails });
+      }
+      else if (state.deferred) ui.sub.textContent = tr('client.sub.deferred');
+      else if (state.refreshing) ui.sub.textContent = tr('client.sub.refreshing');
+      else if (state.serverStale) ui.sub.textContent = tr('client.sub.stale');
       else ui.sub.textContent = tr('client.sub.live', { seconds: intervalSeconds, remaining: seconds });
     } else if (AUTO_RELOAD) {
       if (state.paused) ui.sub.textContent = state.autoPausedForStale ? tr('client.sub.filePaused') : tr('client.sub.paused');
@@ -385,7 +442,21 @@
     ui.pause.textContent = state.paused ? tr('client.resume') : tr('client.pause');
 
     if (state.error) {
-      setNote(tr('client.note.cannotConnect', { error: state.error }), 'error');
+      var errorNote;
+      if (state.errorKind === 'timeout') errorNote = tr('client.note.timeout');
+      else if (state.errorKind === 'network') errorNote = tr('client.note.network', { error: state.errorDetail || state.error || '' });
+      else if (state.errorKind === 'http') errorNote = tr('client.note.http', { status: state.errorDetail || '' });
+      else if (state.errorKind === 'protocol') errorNote = tr('client.note.badResponse');
+      else errorNote = tr('client.note.cannotConnect', { error: state.error });
+      setNote(errorNote, 'error');
+    } else if (MODE === 'http' && state.warming) {
+      setNote(tr('client.note.warming'), '');
+    } else if (MODE === 'http' && state.deferred) {
+      setNote(tr('client.note.editing'), '');
+    } else if (MODE === 'http' && state.serverStale) {
+      setNote(tr('client.note.serverStale'), '');
+    } else if (MODE === 'http' && state.refreshing) {
+      setNote(tr('client.note.refreshing'), '');
     } else if (state.autoPausedForStale) {
       setNote(tr('client.note.stale', { count: MAX_STALE }), '');
     } else if (MODE === 'file' && state.storageBlocked) {
@@ -412,7 +483,7 @@
   function applyFragment(payload, forceBilling) {
     var html = payload && payload.html;
     if (typeof html !== 'string' || html.indexOf('<div class="wrap"') === -1) {
-      throw new Error('返回的数据格式不正确');
+      throw protocolError('client.badFragment');
     }
     // Do not discard unsaved subscription edits during background polling.
     var editor = document.getElementById('billing-settings');
@@ -421,11 +492,11 @@
     var open = openSessionIds();
     var parsed = new DOMParser().parseFromString(html, 'text/html');
     var next = parsed.querySelector('.wrap');
-    if (!next) throw new Error('返回的数据缺少报告主体');
+    if (!next) throw protocolError('client.badStructure');
     var imported = document.importNode(next, true);
     imported.id = 'live-wrap';
     var current = document.getElementById('live-wrap');
-    if (!current) throw new Error('页面结构已变化');
+    if (!current) throw protocolError('client.badPage');
     if (forceBilling && editor) {
       var replacementEditor = imported.querySelector('#billing-settings');
       if (replacementEditor) replacementEditor.replaceWith(editor);
@@ -461,22 +532,160 @@
     }, 900);
   }
 
+  function settleSuccess() {
+    state.busy = false;
+    state.error = null;
+    state.errorKind = null;
+    state.errorDetail = null;
+    state.fails = 0;
+    state.warming = false;
+    state.nextAt = Date.now() + INTERVAL;
+    window.clearTimeout(state.retryTimer);
+    state.retryTimer = null;
+  }
+
+  function scheduleRetry() {
+    if (state.paused) return;
+    window.clearTimeout(state.retryTimer);
+    state.retryTimer = window.setTimeout(function () {
+      state.retryTimer = null;
+      if (!state.paused) refresh('retry');
+    }, retryDelay(state.fails));
+  }
+
+  function handleFailure(error, timedOut) {
+    state.busy = false;
+    state.fails += 1;
+    state.warming = false;
+    if (timedOut || (error && error.name === 'AbortError')) {
+      state.errorKind = 'timeout';
+      state.error = 'timeout';
+      state.errorDetail = null;
+    } else if (error && error.__liveKind === 'http') {
+      state.errorKind = 'http';
+      state.error = 'HTTP ' + error.__liveStatus;
+      state.errorDetail = String(error.__liveStatus);
+    } else if (error && error.__liveKind === 'protocol') {
+      state.errorKind = 'protocol';
+      state.error = error.message || 'protocol';
+      state.errorDetail = null;
+    } else {
+      state.errorKind = 'network';
+      state.error = (error && error.message) || 'network';
+      state.errorDetail = state.error;
+    }
+    state.nextAt = Date.now() + INTERVAL;
+    render();
+    scheduleRetry();
+  }
+
+  function handleWarming() {
+    state.busy = false;
+    state.error = null;
+    state.errorKind = null;
+    state.errorDetail = null;
+    state.fails += 1;
+    state.warming = true;
+    state.nextAt = Date.now() + INTERVAL;
+    render();
+    scheduleRetry();
+  }
+
+  function handlePayload(payload, locale) {
+    if (!payload || typeof payload !== 'object') throw protocolError('client.badFragment');
+    var unchanged = payload.unchanged === true;
+    var version = typeof payload.version === 'string' && payload.version ? payload.version : null;
+    var generatedAt = typeof payload.generatedAt === 'number' && isFinite(payload.generatedAt) ? payload.generatedAt : null;
+
+    // A matching version is metadata only: the displayed document is already
+    // correct, so no DOM, range, pager or scroll work happens here.
+    if (unchanged) {
+      if (!version) throw protocolError('client.badFragment');
+      state.version = version;
+      state.versionLocale = locale;
+      state.serverStale = payload.stale === true;
+      state.refreshing = payload.refreshing === true;
+      state.deferred = false;
+      if (generatedAt !== null) state.lastGeneratedAt = generatedAt;
+      settleSuccess();
+      render();
+      return;
+    }
+
+    // Old servers have no version and send the full fragment on every poll.
+    // Keep deduping by html for them; the new protocol dedupes on the version.
+    var sameVersion = version !== null && state.version === version && state.versionLocale === locale;
+    var sameOldHtml = version === null && typeof payload.html === 'string' && payload.html === state.lastHtml;
+    if (sameVersion || sameOldHtml) {
+      state.version = version;
+      state.versionLocale = version !== null ? locale : null;
+      if (generatedAt !== null) state.lastGeneratedAt = generatedAt;
+      state.serverStale = payload.stale === true;
+      state.refreshing = payload.refreshing === true;
+      state.deferred = false;
+      settleSuccess();
+      render();
+      return;
+    }
+
+    var before = currentSummary();
+    var applied = applyFragment(payload);
+    if (applied === false) {
+      // An open billing editor keeps the old document. Do not advance the
+      // version, otherwise the next poll would skip the still-undisplayed data.
+      state.deferred = true;
+      settleSuccess();
+      render();
+      return;
+    }
+    state.lastHtml = payload.html;
+    state.version = version;
+    state.versionLocale = version !== null ? locale : null;
+    if (generatedAt !== null) state.lastGeneratedAt = generatedAt;
+    else state.lastGeneratedAt = Date.now();
+    state.serverStale = payload.stale === true;
+    state.refreshing = payload.refreshing === true;
+    state.deferred = false;
+    settleSuccess();
+    var after = currentSummary();
+    if (before.cost !== after.cost || before.tokens !== after.tokens || before.sessions !== after.sessions) {
+      flashChanged();
+    }
+    state.lastCost = after.cost;
+    render();
+  }
+
   function refresh(reason) {
     if (MODE !== 'http' || state.busy) return;
     state.busy = true;
     state.error = null;
-    const requestId = ++state.requestId;
+    state.errorKind = null;
+    state.errorDetail = null;
+    state.warming = false;
+    var requestId = ++state.requestId;
+    var locale = currentLocale();
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    state.controller = controller;
+    var timedOut = false;
+    // Never extend this deadline to hide a slow scan. A refresh that does not
+    // answer in time is retried with the bounded backoff below.
+    var timeout = window.setTimeout(function () {
+      timedOut = true;
+      if (controller) controller.abort();
+    }, REFRESH_TIMEOUT_MS);
+    window.clearTimeout(state.retryTimer);
+    state.retryTimer = null;
     render();
 
-    var controller = typeof AbortController === 'function' ? new AbortController() : null;
-    var timeout = window.setTimeout(function () {
-      if (controller) controller.abort();
-    }, 15000);
     // Ask the server for the page's locale: without it the fragment would come
     // back in the server default and the English page would flip to Chinese.
-    var locale = CONFIG.locale === 'en' ? 'en' : 'zh';
     var url =
       ENDPOINT + (ENDPOINT.indexOf('?') === -1 ? '?' : '&') + 'lang=' + locale + '&t=' + Date.now();
+    // The version is only reusable for the same language: a different locale
+    // must send the full fragment, and the first round has no version at all.
+    if (state.version && state.versionLocale === locale) {
+      url += '&since=' + encodeURIComponent(state.version);
+    }
 
     window
       .fetch(url, {
@@ -485,42 +694,36 @@
         signal: controller ? controller.signal : undefined,
       })
       .then(function (response) {
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        return response.json();
+        if (response.status === 503) {
+          return response.json().then(function (payload) {
+            if (payload && payload.warming === true) return { __liveWarming: true };
+            throw httpError(503);
+          }, function () {
+            throw httpError(503);
+          });
+        }
+        if (!response.ok) throw httpError(response.status);
+        return response.json().then(function (payload) {
+          return payload;
+        }, function () {
+          throw protocolError('client.badFragment');
+        });
       })
       .then(function (payload) {
-        if (requestId !== state.requestId) return;
-        var before = currentSummary();
-        if (payload.html !== state.lastHtml) {
-          if (applyFragment(payload) !== false) state.lastHtml = payload.html;
-        }
-        state.busy = false;
-        state.error = null;
-        state.fails = 0;
-        state.lastGeneratedAt = typeof payload.generatedAt === 'number' ? payload.generatedAt : Date.now();
-        state.nextAt = Date.now() + INTERVAL;
         window.clearTimeout(timeout);
-        var after = currentSummary();
-        if (before.cost !== after.cost || before.tokens !== after.tokens || before.sessions !== after.sessions) {
-          flashChanged();
+        if (state.controller === controller) state.controller = null;
+        if (requestId !== state.requestId) return;
+        if (payload && payload.__liveWarming) {
+          handleWarming();
+          return;
         }
-        state.lastCost = after.cost;
-        render();
+        handlePayload(payload, locale);
       })
       .catch(function (error) {
         window.clearTimeout(timeout);
+        if (state.controller === controller) state.controller = null;
         if (requestId !== state.requestId) return;
-        state.busy = false;
-        state.fails += 1;
-        state.error = error && error.name === 'AbortError' ? '请求超时' : (error && error.message) || '网络错误';
-        state.nextAt = Date.now() + INTERVAL;
-        render();
-        if (!state.paused) {
-          window.clearTimeout(state.retryTimer);
-          state.retryTimer = window.setTimeout(function () {
-            if (!state.paused) refresh('retry');
-          }, Math.min(10000, 1500 * state.fails));
-        }
+        handleFailure(error, timedOut);
       });
   }
 
@@ -535,7 +738,9 @@
 
   function manualRefresh() {
     if (MODE === 'http') {
+      if (state.busy) return;
       window.clearTimeout(state.retryTimer);
+      state.retryTimer = null;
       state.fails = 0;
       refresh('manual');
       return;
@@ -551,10 +756,15 @@
   function setPaused(paused) {
     state.paused = paused;
     state.error = null;
+    state.errorKind = null;
+    state.errorDetail = null;
     state.fails = 0;
     state.busy = false;
+    state.warming = false;
     state.requestId += 1;
+    abortInflight();
     window.clearTimeout(state.retryTimer);
+    state.retryTimer = null;
 
     if (paused) {
       state.nextAt = 0;
@@ -733,10 +943,38 @@
 
   window.addEventListener('dsh-billing-updated', function (event) {
     ++state.requestId; // Ignore any older poll racing the mode update.
+    abortInflight();
+    window.clearTimeout(state.retryTimer);
+    state.retryTimer = null;
     state.busy = false;
-    applyFragment(event.detail, true);
-    state.lastHtml = event.detail.html;
-    state.lastGeneratedAt = event.detail.generatedAt;
+    state.error = null;
+    state.errorKind = null;
+    state.errorDetail = null;
+    state.fails = 0;
+    state.warming = false;
+    var detail = event && event.detail;
+    try {
+      var applied = applyFragment(detail, true);
+      if (applied !== false) {
+        var locale = currentLocale();
+        state.lastHtml = detail.html;
+        if (typeof detail.version === 'string' && detail.version) {
+          state.version = detail.version;
+          state.versionLocale = locale;
+        } else {
+          state.version = null;
+          state.versionLocale = null;
+        }
+        if (typeof detail.generatedAt === 'number') state.lastGeneratedAt = detail.generatedAt;
+        state.serverStale = detail.stale === true;
+        state.refreshing = detail.refreshing === true;
+        state.deferred = false;
+      }
+    } catch (error) {
+      state.errorKind = 'protocol';
+      state.error = (error && error.message) || 'protocol';
+      state.errorDetail = null;
+    }
     state.nextAt = Date.now() + INTERVAL;
     render();
   });

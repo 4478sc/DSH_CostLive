@@ -17,6 +17,7 @@ import { providerPageFileName, providerPageHref, writeProviderPages } from './pr
 import { buildReport } from './report-data.mjs';
 import { buildReportDataset, escapeHtml, renderHtml } from './report-html.mjs';
 import { discoverSessions, readSession } from './sessions.mjs';
+import { fileFingerprint, pricingFingerprint, projectionFingerprint } from './live-cache.mjs';
 import { sortCostMicro } from './money.mjs';
 import { applyOfficialOverlay, loadOfficialReport, loadOfficialState, officialWindowTotals } from './opencode-usage.mjs';
 import { loadSources } from './sources.mjs';
@@ -168,6 +169,12 @@ export function collectLiveReport(options = {}) {
   const providerPricing =
     options.providerPricingDocument ??
     loadProviderPricing(options.providerPricingPath === undefined ? undefined : resolve(options.providerPricingPath));
+  // Optional per-session analysis cache used by the live worker. The price
+  // documents are part of the identity, so a pricing edit clears old rates.
+  const analysisCache = options.analysisCache ?? null;
+  if (analysisCache !== null && typeof analysisCache.prepare === 'function') {
+    analysisCache.prepare(pricingFingerprint({ pricing, usdPricing, providerPricing }));
+  }
   const billingDate = (value) => {
     if (value === undefined) return undefined;
     if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
@@ -191,12 +198,50 @@ export function collectLiveReport(options = {}) {
     }
     let scanned = 0;
     const descriptors = discoverSessions({ home: source.home, workspace: options.workspace, since: billing.mode === 'real' ? undefined : since, until: billing.mode === 'real' ? undefined : until });
+    const sourceKey = `${source.label}\u0000${source.home}`;
     for (const descriptor of descriptors) {
+      const cacheKey = analysisCache !== null ? `${sourceKey}\u0000${descriptor.logPath}` : null;
       try {
+        let fingerprint = null;
+        if (analysisCache !== null) {
+          try {
+            fingerprint = `${fileFingerprint(descriptor.logPath)}|${projectionFingerprint(source.home, descriptor)}`;
+          } catch {
+            fingerprint = null;
+          }
+        }
+        if (fingerprint !== null) {
+          const cached = analysisCache.get(cacheKey, fingerprint);
+          if (cached !== null) {
+            // Fresh wrapper objects: the official overlay mutates result and
+            // result.meta, so cached entries must stay pristine between scans.
+            results.push({
+              meta: { ...cached.meta, source: source.label, sourceHome: source.home },
+              analysis: cached.analysis,
+              projection: cached.projection,
+            });
+            scanned += 1;
+            continue;
+          }
+        }
         const { meta, events, projection } = readSession(descriptor);
+        const analysis = analyzeEvents(events, pricing, usdPricing, providerPricing);
+        if (analysisCache !== null && fingerprint !== null) {
+          let after = null;
+          try {
+            after = `${fileFingerprint(descriptor.logPath)}|${projectionFingerprint(source.home, descriptor)}`;
+          } catch {
+            after = null;
+          }
+          // A file still being appended/replaced between the two stats is
+          // used for this scan but not cached; the next scan re-reads it.
+          if (after === fingerprint) {
+            analysisCache.set(cacheKey, fingerprint, { meta: { ...meta }, analysis, projection });
+          }
+        }
         meta.source = source.label;
         meta.sourceHome = source.home;
-        results.push({ meta, analysis: analyzeEvents(events, pricing, usdPricing, providerPricing), projection });
+        results.push({ meta, analysis, projection });
         scanned += 1;
       } catch (error) {
         if (typeof options.onWarning === 'function') {

@@ -1,36 +1,42 @@
 /**
- * A tiny local HTTP server for the live dashboard.
+ * Live dashboard HTTP server.
  *
  * Routes (GET/HEAD unless noted, no directory serving):
  *   /                 the live page (server-rendered snapshot + polling client)
- *   /api/fragment     fresh report body + metadata, consumed every 20 s
+ *   /api/fragment     report body + metadata; optional ?since=<version> returns
+ *                     a small unchanged envelope when the content matches
  *   /api/report       the same JSON document as `dsh-cost report --format json`
- *   /api/health       liveness/scan diagnostics
+ *   /api/health       liveness/scan diagnostics (never triggers a scan)
  *   /api/billing      local settings (PUT is loopback-only, same-origin JSON)
  *   /api/report.csv   current server report in CSV format
  *   /pricing/<id>     one standalone price page per provider; a legacy id (such
  *                     as /pricing/deepseek) redirects to the canonical page
  *
- * The server binds to loopback by default and refreshes on demand: each poll
- * re-reads the DSH session logs. A 1-second cache coalesces simultaneous
- * requests without making the page feel stale.
+ * Scans run in a persistent worker thread. The HTTP server never scans inline:
+ * every route reads the atomically published last-good snapshot, so a 30-second
+ * scan cannot block requests or health checks.
  */
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { formatMoney } from './money.mjs';
-import { formatCny, formatTokens, loadUsdPricing } from './pricing.mjs';
+import { formatTokens, loadUsdPricing } from './pricing.mjs';
 import { loadProviderPricing } from './provider-pricing.mjs';
 import { canonicalPageId, providerPageHref, renderProviderPage } from './pricing-pages.mjs';
 import {
   DEFAULT_INTERVAL_MS,
   DEFAULT_PORT,
   LIVE_VERSION,
-  collectLiveReport,
   renderLiveDocument,
   renderLiveFragment,
   summarizeReport,
 } from './live.mjs';
+import {
+  liveContentVersion,
+  providerDocsFingerprint,
+  reportContentFingerprint,
+} from './live-cache.mjs';
 import { localeFromAcceptLanguage, normalizeLocale } from './i18n.mjs';
 import { loadBilling, saveBilling } from './billing-config.mjs';
 import { toCsv } from './report-data.mjs';
@@ -51,6 +57,15 @@ const HTML_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
 };
+
+const WARMING_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CostLive</title></head>
+<body style="font-family:system-ui,sans-serif;padding:2rem;color:#334155">
+<p>CostLive 正在预热数据… / CostLive is warming up…</p>
+<p style="color:#64748b">页面会在首次扫描完成后自动刷新。</p>
+</body>
+</html>`;
 
 /** `HH:mm:ss` in local time, for console lines. */
 export function clockLabel(ms = Date.now()) {
@@ -123,13 +138,19 @@ function listenOnce(server, host, port) {
  * @param {object} [options]
  * @param {string} [options.host='127.0.0.1']
  * @param {number} [options.port=4173] - 0 picks a free port.
- * @param {number} [options.intervalMs=20000] - sent to the browser.
+ * @param {number} [options.intervalMs=20000] - background scan interval and
+ *   browser refresh hint.
  * @param {object} [options.reportOptions] - home/pricing/model/... filters.
  * @param {boolean} [options.open=false] - open the page after listening.
  * @param {boolean} [options.portFallback=true] - try port+1..+20 when busy.
  * @param {string} [options.title]
  * @param {Console} [options.logger]
- * @returns {Promise<{server: import('node:http').Server, host: string, port: number, url: string, close: () => Promise<void>, refresh: () => object, current: () => object|null}>}
+ * @param {boolean} [options.waitForWarmup=true] - wait for the first snapshot
+ *   before resolving; with false the server listens immediately and answers
+ *   /api/fragment with 503 {warming:true} until the first scan finishes.
+ * @param {number} [options.scanDelayMs=0] - test-only artificial scan delay.
+ * @param {object} [options.cacheOptions] - SessionAnalysisCache limits.
+ * @returns {Promise<{server: import('node:http').Server, host: string, port: number, url: string, close: () => Promise<void>, refresh: () => Promise<object>, current: () => object|null}>}
  */
 export async function startLiveServer(options = {}) {
   const {
@@ -142,6 +163,9 @@ export async function startLiveServer(options = {}) {
     title = null,
     logger = console,
     locale: rawLocale = null,
+    waitForWarmup = true,
+    scanDelayMs = 0,
+    cacheOptions,
   } = options;
   // Server default locale: --lang / DSH_COST_LANG, else zh; a request can still
   // override it with ?lang= or Accept-Language.
@@ -152,14 +176,8 @@ export async function startLiveServer(options = {}) {
 
   const startedAt = Date.now();
   const warned = new Set();
-  const collectOptions = {
-    ...reportOptions,
-    onWarning(message) {
-      if (warned.has(message)) return;
-      warned.add(message);
-      logger.warn?.(`[${clockLabel()}] 警告: ${message}`);
-    },
-  };
+  const workerOptions = { ...reportOptions };
+  delete workerOptions.onWarning;
 
   // Provider price pages read the same config documents the report uses, so a
   // custom --pricing/--usd path keeps the page and the bill in agreement.
@@ -183,11 +201,33 @@ export async function startLiveServer(options = {}) {
     return { card, usd };
   }
 
-  let cache = null;
+  let snapshot = null; // { report, docs, reportFingerprint, docsFingerprint, rendered, pages }
   let lastError = null;
+  let lastCacheStats = null;
   let scans = 0;
   let lastScanMs = 0;
   let lastSignature = '';
+  let dirty = false; // a settings write needs a fresh report before it is clean
+  let invalidationSeq = 0;
+  let closed = false;
+  let closing = null;
+  let worker = null;
+  let currentJob = null;
+  let queuedJob = null;
+  let timer = null;
+  let nextJobId = 1;
+  const pendingRequests = new Map(); // job id -> { resolve, reject }
+
+  function clearTimer() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function staleNow() {
+    return Boolean(lastError) || dirty;
+  }
 
   function signatureOf(report) {
     return `${report.summary.sessions}|${report.summary.costMicroCny}|${report.summary.costMicroUsd}|${report.summary.totalTokens}`;
@@ -214,50 +254,235 @@ export async function startLiveServer(options = {}) {
     logger.log?.(`[${clockLabel()}] ${parts.join(' · ')}`);
   }
 
-  /**
-   * Recompute the report. With `force=false`, a sub-second-old snapshot is
-   * reused so one page load plus its first poll does not scan twice.
-   * On failure the last good snapshot is served with `error` attached.
-   */
-  function refresh(force = true) {
-    const now = Date.now();
-    if (!force && cache !== null && now - cache.at < 1000) return cache;
-    const started = Date.now();
-    try {
-      const report = collectLiveReport(collectOptions);
-      const scanMs = Math.max(1, Date.now() - started);
-      scans += 1;
-      lastScanMs = scanMs;
-      lastError = null;
-      const docs = providerDocs();
-      const fragment = renderLiveFragment(report, { locale: defaultLocale, providerPricing: docs.card, usdPricing: docs.usd, pricingHref: providerPageHref });
-      const page = renderLiveDocument({
-        report,
+  /** Atomically publish a complete successful snapshot. */
+  function publishSnapshot(report, scanMs) {
+    const docs = providerDocs();
+    const reportFingerprint = reportContentFingerprint(report);
+    const docsFingerprint = providerDocsFingerprint(docs);
+    const version = liveContentVersion({ reportFingerprint, docsFingerprint, locale: defaultLocale, schema: LIVE_VERSION });
+    const fragment = renderLiveFragment(report, {
+      locale: defaultLocale,
+      providerPricing: docs.card,
+      usdPricing: docs.usd,
+      pricingHref: providerPageHref,
+    });
+    const previous = snapshot;
+    snapshot = {
+      report,
+      docs,
+      reportFingerprint,
+      docsFingerprint,
+      rendered: new Map([[defaultLocale, { fragment, version }]]),
+      pages: new Map(),
+      publishedAt: Date.now(),
+    };
+    logChange(previous?.report ?? null, report, scanMs);
+  }
+
+  /** Render (and cache) the fragment for one locale against one snapshot. */
+  function renderForLocale(locale) {
+    const current = snapshot;
+    if (current === null) throw new Error('no snapshot');
+    let entry = current.rendered.get(locale);
+    if (entry === undefined) {
+      const version = liveContentVersion({
+        reportFingerprint: current.reportFingerprint,
+        docsFingerprint: current.docsFingerprint,
+        locale,
+        schema: LIVE_VERSION,
+      });
+      const fragment = renderLiveFragment(current.report, {
+        locale,
+        providerPricing: current.docs.card,
+        usdPricing: current.docs.usd,
+        pricingHref: providerPageHref,
+      });
+      entry = { fragment, version };
+      current.rendered.set(locale, entry);
+    }
+    return entry;
+  }
+
+  function pageForLocale(locale) {
+    const current = snapshot;
+    if (current === null) throw new Error('no snapshot');
+    let page = current.pages.get(locale);
+    if (page === undefined) {
+      page = renderLiveDocument({
+        report: current.report,
         mode: 'http',
         intervalMs,
         title: pageTitle,
         serverUrl: null,
-        locale: defaultLocale,
-        providerPricing: docs.card,
-        usdPricing: docs.usd,
+        locale,
+        providerPricing: current.docs.card,
+        usdPricing: current.docs.usd,
         pricingHref: providerPageHref,
       });
-      const previous = cache?.report ?? null;
-      cache = { at: Date.now(), report, fragment, page, error: null };
-      logChange(previous, report, scanMs);
-      return cache;
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
-      if (cache !== null) {
-        cache = { ...cache, error: lastError };
-        return cache;
+      current.pages.set(locale, page);
+    }
+    return page;
+  }
+
+  function handleWorkerMessage(message) {
+    if (message === null || typeof message !== 'object') return;
+    if (message.type === 'warning') {
+      const text = typeof message.message === 'string' ? message.message : String(message.message ?? '');
+      if (text !== '' && !warned.has(text)) {
+        warned.add(text);
+        logger.warn?.(`[${clockLabel()}] 警告: ${text}`);
       }
-      throw error;
+      return;
+    }
+    if (message.type === 'worker-error') {
+      logger.warn?.(`[${clockLabel()}] 扫描线程异常: ${message.message}`);
+      return;
+    }
+    if (message.type === 'result') {
+      const waiter = pendingRequests.get(message.id);
+      if (waiter === undefined) return;
+      pendingRequests.delete(message.id);
+      if (message.ok === true) waiter.resolve(message);
+      else waiter.reject(new Error(message.error || '扫描失败'));
     }
   }
 
-  // Fail fast on a bad home / pricing table, exactly like the CLI.
-  refresh(true);
+  function rejectPending(error) {
+    for (const [id, waiter] of pendingRequests) {
+      pendingRequests.delete(id);
+      waiter.reject(error);
+    }
+  }
+
+  function workerFailed(instance, error) {
+    if (worker === instance) worker = null;
+    const failure = error instanceof Error ? error : new Error(String(error));
+    rejectPending(failure);
+    if (closed) return;
+    lastError = failure.message;
+    if (currentJob === null && queuedJob === null) {
+      scheduleNext(Math.min(intervalMs, 5000));
+    }
+  }
+
+  function ensureWorker() {
+    if (worker !== null) return worker;
+    const instance = new Worker(new URL('./live-worker.mjs', import.meta.url), {
+      workerData: {
+        cacheOptions: cacheOptions ?? {},
+        scanDelayMs: Number.isFinite(Number(scanDelayMs)) ? Math.max(0, Number(scanDelayMs)) : 0,
+      },
+    });
+    worker = instance;
+    instance.on('message', handleWorkerMessage);
+    instance.on('error', (error) => workerFailed(instance, error));
+    instance.on('exit', (code) => {
+      if (worker !== instance) return;
+      worker = null;
+      if (!closed) workerFailed(instance, new Error(`扫描线程已退出（code ${code}）`));
+    });
+    // The HTTP server keeps the process alive; the worker should not.
+    instance.unref?.();
+    return instance;
+  }
+
+  function sendScan(job) {
+    return new Promise((resolveScan, rejectScan) => {
+      let instance;
+      try {
+        instance = ensureWorker();
+      } catch (error) {
+        rejectScan(error);
+        return;
+      }
+      pendingRequests.set(job.id, { resolve: resolveScan, reject: rejectScan });
+      try {
+        instance.postMessage({ type: 'scan', id: job.id, options: workerOptions });
+      } catch (error) {
+        pendingRequests.delete(job.id);
+        rejectScan(error);
+      }
+    });
+  }
+
+  function scheduleNext(delay) {
+    if (closed) return;
+    clearTimer();
+    const ms = Math.max(10, Number.isFinite(delay) ? delay : 5000);
+    timer = setTimeout(() => {
+      timer = null;
+      if (closed) return;
+      requestScan({ wait: false, reason: 'background' });
+    }, ms);
+    timer.unref?.();
+  }
+
+  async function runScan(job) {
+    try {
+      const result = await sendScan(job);
+      if (closed) throw new Error('live server closed');
+      const scanMs = Math.max(1, Number(result.scanMs) || 0);
+      publishSnapshot(result.report, scanMs);
+      lastScanMs = scanMs;
+      scans += 1;
+      lastCacheStats = result.cache ?? lastCacheStats;
+      lastError = null;
+      if (job.invalidationSeqAtStart === invalidationSeq) dirty = false;
+      for (const waiter of job.waiters) waiter.resolve(snapshot);
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      if (closed) {
+        for (const waiter of job.waiters) waiter.reject(new Error('live server closed'));
+      } else {
+        lastError = failure.message;
+        for (const waiter of job.waiters) waiter.reject(failure);
+      }
+    } finally {
+      if (currentJob === job) currentJob = null;
+      if (!closed) {
+        if (queuedJob !== null) {
+          const next = queuedJob;
+          queuedJob = null;
+          startJob(next);
+        } else {
+          scheduleNext(lastError === null ? intervalMs : Math.min(intervalMs, 5000));
+        }
+      }
+    }
+  }
+
+  function startJob(job) {
+    currentJob = job;
+    job.invalidationSeqAtStart = invalidationSeq;
+    clearTimer();
+    void runScan(job);
+  }
+
+  /**
+   * Ask the single background scan loop for a scan. With `fresh` a caller that
+   * arrives during a scan waits for the next round (never the in-flight one).
+   */
+  function requestScan({ fresh = false, wait = false, reason = 'background' } = {}) {
+    if (closed) {
+      return wait ? Promise.reject(new Error('live server closed')) : undefined;
+    }
+    let resolveWait;
+    let rejectWait;
+    const promise = wait ? new Promise((resolve, reject) => { resolveWait = resolve; rejectWait = reject; }) : null;
+    const waiter = wait ? { resolve: resolveWait, reject: rejectWait } : null;
+    if (currentJob === null) {
+      const job = { id: nextJobId++, reason, waiters: waiter ? [waiter] : [] };
+      startJob(job);
+    } else if (fresh) {
+      if (queuedJob === null) queuedJob = { id: nextJobId++, reason, waiters: [] };
+      if (waiter !== null) queuedJob.waiters.push(waiter);
+    } else if (wait) {
+      if (waiter !== null) currentJob.waiters.push(waiter);
+    } else {
+      /* a background request during an in-flight scan coalesces into it */
+    }
+    return promise;
+  }
 
   const server = createServer(async (request, response) => {
     const method = request.method ?? 'GET';
@@ -286,9 +511,14 @@ export async function startLiveServer(options = {}) {
         const config = normalizeBilling(modeOnly ? { ...loadBilling(reportOptions.billingPath), mode: input.mode } : input);
         if (reportOptions.billingDocument || reportOptions.billingMode || reportOptions.model || reportOptions.workspace || reportOptions.top || reportOptions.pricedOnly) throw new Error('Settings are read-only when report overrides or scope filters are active');
         saveBilling(reportOptions.billingPath, config);
-        cache = null;
-        const current = refresh(true);
-        sendJson(response, 200, { ok: true, config, ...(modeOnly ? { fragment: renderLiveFragment(current.report, { locale: normalizeLocale(input.locale) }) } : {}) });
+        // Settings changed: invalidate the published snapshot's clean state and
+        // wait for a scan that starts after this write before answering.
+        dirty = true;
+        invalidationSeq += 1;
+        await requestScan({ fresh: true, wait: true, reason: 'billing' });
+        const targetLocale = normalizeLocale(input.locale);
+        const fragment = modeOnly ? renderForLocale(targetLocale).fragment : null;
+        sendJson(response, 200, { ok: true, config, ...(modeOnly ? { fragment } : {}) });
       } catch (error) { sendJson(response, 400, { error: error.message }); }
       return;
     }
@@ -313,25 +543,37 @@ export async function startLiveServer(options = {}) {
       requested !== null && requested !== ''
         ? normalizeLocale(requested)
         : localeFromAcceptLanguage(request.headers['accept-language'] ?? '');
+    const since = query.get('since');
+    const wantsRefresh = ['1', 'true', 'yes'].includes((query.get('refresh') ?? '').toLowerCase());
+
+    function sendWarmingJson() {
+      const body = Buffer.from(`${JSON.stringify({ warming: true })}\n`, 'utf8');
+      response.writeHead(503, { ...JSON_HEADERS, 'Retry-After': '2', 'Content-Length': body.length });
+      response.end(headOnly ? undefined : body);
+    }
+
+    function sendWarmingHtml() {
+      const body = Buffer.from(WARMING_HTML, 'utf8');
+      response.writeHead(503, { ...HTML_HEADERS, 'Retry-After': '2', 'Content-Length': body.length });
+      response.end(headOnly ? undefined : body);
+    }
+
+    async function ensureFreshIfRequested() {
+      if (!wantsRefresh) return;
+      try {
+        await requestScan({ fresh: true, wait: true, reason: 'forced' });
+      } catch {
+        /* keep serving the last good snapshot if there is one */
+      }
+    }
 
     try {
       if (pathname === '/' || pathname === '/index.html') {
-        const current = refresh(false);
-        const page =
-          locale === defaultLocale
-            ? current.page
-            : renderLiveDocument({
-                report: current.report,
-                mode: 'http',
-                intervalMs,
-                title: pageTitle,
-                serverUrl: null,
-                locale,
-                providerPricing: providerDocs().card,
-                usdPricing: providerDocs().usd,
-                pricingHref: providerPageHref,
-              });
-        sendHtml(response, 200, page, headOnly);
+        if (snapshot === null) {
+          sendWarmingHtml();
+          return;
+        }
+        sendHtml(response, 200, pageForLocale(locale), headOnly);
         return;
       }
       // Provider price pages: same-origin, one document per provider id. The URL
@@ -361,13 +603,13 @@ export async function startLiveServer(options = {}) {
           response.end();
           return;
         }
-        const current = refresh(false);
-        const docs = providerDocs();
+        if (snapshot === null) { sendWarmingJson(); return; }
+        const current = snapshot;
         const page = renderProviderPage({
           id: pageId,
           report: current.report,
-          card: docs.card,
-          usdPricing: docs.usd,
+          card: current.docs.card,
+          usdPricing: current.docs.usd,
           pricing: current.report.pricing ?? null,
           locale,
           backHref: '/',
@@ -381,17 +623,24 @@ export async function startLiveServer(options = {}) {
         return;
       }
       if (pathname === '/api/fragment') {
-        const current = refresh(false);
-        if (locale !== defaultLocale) {
+        await ensureFreshIfRequested();
+        if (snapshot === null) { sendWarmingJson(); return; }
+        const entry = renderForLocale(locale);
+        if (typeof since === 'string' && since !== '' && since === entry.version) {
           sendJson(
             response,
             200,
             {
-              ...renderLiveFragment(current.report, { locale, providerPricing: providerDocs().card, usdPricing: providerDocs().usd, pricingHref: providerPageHref }),
+              version: entry.version,
+              unchanged: true,
+              refreshing: currentJob !== null,
+              stale: staleNow(),
+              generatedAt: snapshot.report.generatedAt,
+              generatedAtISO: snapshot.report.generatedAtISO,
+              locale,
               intervalMs,
-              stale: Boolean(current.error),
-              error: current.error ?? null,
               scans,
+              error: lastError === null ? null : String(lastError).slice(0, 300),
             },
             headOnly,
           );
@@ -401,10 +650,13 @@ export async function startLiveServer(options = {}) {
           response,
           200,
           {
-            ...current.fragment,
+            ...entry.fragment,
+            version: entry.version,
+            unchanged: false,
+            refreshing: currentJob !== null,
+            stale: staleNow(),
+            error: lastError ?? null,
             intervalMs,
-            stale: Boolean(current.error),
-            error: current.error ?? null,
             scans,
           },
           headOnly,
@@ -413,26 +665,34 @@ export async function startLiveServer(options = {}) {
       }
       if (pathname === '/api/billing') { sendJson(response, 200, loadBilling(reportOptions.billingPath), headOnly); return; }
       if (pathname === '/api/report.csv') {
-        const current = refresh(true);
-        const text = toCsv(current.report);
+        await ensureFreshIfRequested();
+        if (snapshot === null) { sendWarmingJson(); return; }
+        const text = toCsv(snapshot.report);
         response.writeHead(200, { ...JSON_HEADERS, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="costlive.csv"' });
         response.end(headOnly ? undefined : text); return;
       }
       if (pathname === '/api/report') {
-        const current = refresh(true);
+        await ensureFreshIfRequested();
+        if (snapshot === null) { sendWarmingJson(); return; }
         sendJson(
           response,
           200,
           {
-            ...current.report,
-            live: { stale: Boolean(current.error), error: current.error ?? null, scans, lastScanMs },
+            ...snapshot.report,
+            live: {
+              stale: staleNow(),
+              error: lastError ?? null,
+              scans,
+              lastScanMs,
+              refreshing: currentJob !== null,
+            },
           },
           headOnly,
         );
         return;
       }
       if (pathname === '/api/health') {
-        const current = cache;
+        const current = snapshot;
         sendJson(
           response,
           200,
@@ -445,9 +705,12 @@ export async function startLiveServer(options = {}) {
             lastScanMs,
             lastError,
             intervalMs,
+            warming: current === null,
+            refreshing: currentJob !== null,
+            stale: staleNow(),
             home: current?.report.home ?? null,
             generatedAt: current?.report.generatedAt ?? null,
-            stale: Boolean(current?.error),
+            cacheStats: lastCacheStats,
             ...(current ? summarizeReport(current.report) : {}),
           },
           headOnly,
@@ -461,8 +724,8 @@ export async function startLiveServer(options = {}) {
       }
       sendText(response, 404, 'Not Found');
     } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
-      sendJson(response, 500, { ok: false, error: lastError });
+      const message = error instanceof Error ? error.message : String(error);
+      sendJson(response, 500, { ok: false, error: message });
     }
   });
 
@@ -486,30 +749,70 @@ export async function startLiveServer(options = {}) {
 
   const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
   const url = `http://${displayHost.includes(':') ? `[${displayHost}]` : displayHost}:${boundPort}/`;
-  const current = cache;
-
-  logger.log?.('dsh-cost live · 实时费用面板');
-  logger.log?.(`  地址   ${url}`);
-  logger.log?.(
-    current.report.sources?.length > 0
-      ? `  数据   ${current.report.sources.map((source) => `${source.label}=${source.sessions}${source.error ? '(offline)' : ''}`).join(' · ')}`
-      : `  数据   ${current.report.home}`,
-  );
-  logger.log?.(`  刷新   每 ${Math.round(intervalMs / 1000)} 秒（浏览器拉取 /api/fragment）`);
-  logger.log?.(`  会话   ${current.report.summary.sessions} 个 · ${formatMoney(current.report.summary.costMicroCny, current.report.summary.costMicroUsd)} · ${formatTokens(current.report.summary.totalTokens)} tokens`);
-  logger.log?.('  停止   Ctrl+C');
-  if (open) openBrowser(url);
 
   async function close() {
-    try {
-      server.closeAllConnections?.();
-    } catch {
-      /* Node < 18.2 */
-    }
-    await new Promise((resolve) => {
-      server.close(() => resolve());
-    });
+    if (closing !== null) return closing;
+    closing = (async () => {
+      closed = true;
+      clearTimer();
+      const error = new Error('live server closed');
+      for (const job of [currentJob, queuedJob]) {
+        if (job === null) continue;
+        for (const waiter of job.waiters) waiter.reject(error);
+        job.waiters = [];
+      }
+      rejectPending(error);
+      const dying = worker;
+      worker = null;
+      if (dying !== null) {
+        dying.removeAllListeners();
+        try {
+          await dying.terminate();
+        } catch {
+          /* best effort */
+        }
+      }
+      try {
+        server.closeAllConnections?.();
+      } catch {
+        /* Node < 18.2 */
+      }
+      await new Promise((resolveClose) => {
+        server.close(() => resolveClose());
+      });
+    })();
+    return closing;
   }
+
+  if (waitForWarmup) {
+    try {
+      await requestScan({ fresh: true, wait: true, reason: 'startup' });
+    } catch (error) {
+      await close();
+      throw error;
+    }
+  } else {
+    requestScan({ fresh: true, wait: false, reason: 'startup' });
+  }
+
+  const current = snapshot;
+  logger.log?.('dsh-cost live · 实时费用面板');
+  logger.log?.(`  地址   ${url}`);
+  if (current !== null) {
+    logger.log?.(
+      current.report.sources?.length > 0
+        ? `  数据   ${current.report.sources.map((source) => `${source.label}=${source.sessions}${source.error ? '(offline)' : ''}`).join(' · ')}`
+        : `  数据   ${current.report.home}`,
+    );
+  } else {
+    logger.log?.('  状态   预热中（首次后台扫描完成后可用）');
+  }
+  logger.log?.(`  刷新   每 ${Math.round(intervalMs / 1000)} 秒后台扫描（浏览器读取最近快照）`);
+  if (current !== null) {
+    logger.log?.(`  会话   ${current.report.summary.sessions} 个 · ${formatMoney(current.report.summary.costMicroCny, current.report.summary.costMicroUsd)} · ${formatTokens(current.report.summary.totalTokens)} tokens`);
+  }
+  logger.log?.('  停止   Ctrl+C');
+  if (open) openBrowser(url);
 
   return {
     server,
@@ -517,7 +820,7 @@ export async function startLiveServer(options = {}) {
     port: boundPort,
     url,
     close,
-    refresh: () => refresh(true),
-    current: () => cache,
+    refresh: () => requestScan({ fresh: true, wait: true, reason: 'manual' }),
+    current: () => snapshot,
   };
 }

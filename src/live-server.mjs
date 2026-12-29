@@ -38,6 +38,7 @@ import {
   reportContentFingerprint,
 } from './live-cache.mjs';
 import { localeFromAcceptLanguage, normalizeLocale } from './i18n.mjs';
+import { themeBootstrapScript } from './theme.mjs';
 import { loadBilling, saveBilling } from './billing-config.mjs';
 import { toCsv } from './report-data.mjs';
 import { normalizeBilling } from './billing.mjs';
@@ -60,10 +61,16 @@ const HTML_HEADERS = {
 
 const WARMING_HTML = `<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CostLive</title></head>
-<body style="font-family:system-ui,sans-serif;padding:2rem;color:#334155">
+<head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><meta name="viewport" content="width=device-width, initial-scale=1"><script>${themeBootstrapScript()}</script><style>
+:root{color-scheme:light}html[data-theme="dark"]{color-scheme:dark}
+body{font-family:system-ui,sans-serif;padding:2rem;color:#334155;background:#fff}
+html[data-theme="dark"] body{color:#e6edf5;background:#0f141b}
+.muted{color:#64748b}
+html[data-theme="dark"] .muted{color:#9ba9ba}
+</style><title>CostLive</title></head>
+<body>
 <p>CostLive 正在预热数据… / CostLive is warming up…</p>
-<p style="color:#64748b">页面会在首次扫描完成后自动刷新。</p>
+<p class="muted">页面会在首次扫描完成后自动刷新。</p>
 </body>
 </html>`;
 

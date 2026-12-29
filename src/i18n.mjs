@@ -236,6 +236,11 @@ export const MESSAGES = Object.freeze({
 
     'lang.switch': 'English',
     'lang.switchLabel': '切换为英文',
+    'theme.group': '颜色主题',
+    'theme.light': '浅色',
+    'theme.dark': '深色',
+    'theme.lightTitle': '使用浅色模式',
+    'theme.darkTitle': '使用深色模式',
 
     'client.live': '实时',
     'client.paused': '已暂停',
@@ -507,6 +512,11 @@ export const MESSAGES = Object.freeze({
 
     'lang.switch': '中文',
     'lang.switchLabel': 'Switch to Chinese',
+    'theme.group': 'Color theme',
+    'theme.light': 'Light',
+    'theme.dark': 'Dark',
+    'theme.lightTitle': 'Use light mode',
+    'theme.darkTitle': 'Use dark mode',
 
     'client.live': 'live',
     'client.paused': 'paused',

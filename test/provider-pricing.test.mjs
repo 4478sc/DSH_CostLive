@@ -31,6 +31,7 @@ import { collectLiveReport, renderLiveFragment, writeLiveSnapshot } from '../src
 import { startLiveServer } from '../src/live-server.mjs';
 import { providerPageEntries, providerPageFileName, providerPageHref, renderPriceLinks, renderProviderPage, tierOverlap } from '../src/pricing-pages.mjs';
 import { main } from '../src/cli.mjs';
+import { themeBootstrapScript, themeRuntimeScript } from '../src/theme.mjs';
 
 /** group id, model id, standard [in,out,cacheW,cacheR], long row or null, long threshold override. */
 const TRANSCRIBED = [
@@ -600,7 +601,10 @@ test('provider ids and model ids are escaped on the page', () => {
   const page = renderProviderPage({ id: 'evil<&"provider', report: null, card: hostile, usdPricing: null, pricing: null, locale: 'zh' });
   assert.doesNotMatch(page, /<img src=x/u);
   assert.match(page, /&lt;img src=x onerror=alert\(1\)&gt;/u);
-  assert.doesNotMatch(page, /<script/u);
+  // The only scripts are the trusted theme bootstrap/runtime; hostile ids never reach them.
+  const scripts = [...page.matchAll(/<script>([\s\S]*?)<\/script>/gu)].map((match) => match[1]);
+  assert.deepEqual(scripts, [themeBootstrapScript(), themeRuntimeScript()]);
+  assert.ok(scripts.every((source) => !source.includes('evil<&"provider') && !source.includes('model<img')));
   assert.equal(providerPageHref('a b&c'), '/pricing/a%20b%26c');
   const links = renderPriceLinks({
     report: { providerUsage: [], pricing: null },

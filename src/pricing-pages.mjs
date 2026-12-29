@@ -24,6 +24,7 @@ import { DEFAULT_PEAK_HOURS, describePeakHours, formatCny, formatTokens } from '
 import { buildProviderUsage } from './report-data.mjs';
 import { summarizeProviderPricing } from './provider-pricing.mjs';
 import { normalizeLocale, t } from './i18n.mjs';
+import { THEME_CSS, themeBootstrapScript, themeRuntimeScript, themeSelector } from './theme.mjs';
 
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -217,11 +218,7 @@ export function renderPriceLinks({ report, card = null, usdPricing = null, prici
 }
 
 const PAGE_CSS = [
-  ":root {",
-  "    --bg: #f4f6f9; --card: #ffffff; --text: #1c2430; --muted: #6b7787; --line: #e3e8ef;",
-  "    --accent: #0f766e; --accent-soft: #ccfbf1; --warn: #b45309; --warn-soft: #fef3c7;",
-  "    --mono: ui-monospace, \"Cascadia Code\", \"SFMono-Regular\", Consolas, monospace;",
-  "  }",
+  THEME_CSS,
   "  * { box-sizing: border-box; }",
   "  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.6 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Microsoft YaHei\", \"PingFang SC\", sans-serif; -webkit-font-smoothing: antialiased; }",
   "  .pp-wrap { max-width: 1080px; margin: 0 auto; padding: 40px 24px 56px; }",
@@ -231,6 +228,8 @@ const PAGE_CSS = [
   "  .pp-lede { color: var(--text); margin: 6px 0; }",
   "  .pp-meta { color: var(--muted); font-size: 12px; margin: 4px 0; }",
   "  .pp-back { display: inline-block; margin-top: 10px; font-size: 12px; color: var(--accent); text-decoration: none; border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; background: var(--card); }",
+  "  .pp-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }",
+  "  .pp-actions .pp-back { margin-top: 0; }",
   "  .pp-back:hover { border-color: var(--accent); }",
   "  .pp-card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; margin: 16px 0; overflow: hidden; }",
   "  .pp-card > h2 { font-size: 13px; font-weight: 650; letter-spacing: .04em; color: var(--muted); margin: 0; padding: 16px 20px 10px; text-transform: uppercase; }",
@@ -246,15 +245,15 @@ const PAGE_CSS = [
   "  .rate { display: inline-flex; flex-direction: column; align-items: flex-end; line-height: 1.35; }",
   "  .rate .usd { color: var(--text); }",
   "  .rate .cny { color: var(--accent); font-size: 11.5px; }",
-  "  tr.is-long td { background: #fbfdff; }",
+  "  tr.is-long td { background: var(--long-row-bg); }",
   "  tr.is-conflict td { background: var(--warn-soft); }",
-  "  tr.pp-note-row td { background: #fffbeb; color: var(--warn); font-size: 12px; }",
+  "  tr.pp-note-row td { background: var(--note-bg-soft); color: var(--warn); font-size: 12px; }",
   "  .chip { display: inline-block; border-radius: 999px; padding: 0 8px; font-size: 11px; font-weight: 650; line-height: 18px; }",
-  "  .chip-warn { background: var(--warn-soft); color: var(--warn); border: 1px solid #fcd34d; }",
-  "  .chip-ok { background: var(--accent-soft); color: var(--accent); border: 1px solid #99f6e4; }",
-  "  .chip-muted { background: #eef2f6; color: var(--muted); border: 1px solid var(--line); }",
+  "  .chip-warn { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-border); }",
+  "  .chip-ok { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }",
+  "  .chip-muted { background: var(--bg-chip); color: var(--muted); border: 1px solid var(--line); }",
   "  .note { padding: 12px 20px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); }",
-  "  .note.warn { background: var(--warn-soft); color: var(--warn); border-top-color: #fcd34d; }",
+  "  .note.warn { background: var(--warn-soft); color: var(--warn); border-top-color: var(--warn-border); }",
   "  footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 26px; line-height: 1.8; }",
   "  @media (max-width: 720px) { .pp-wrap { padding: 24px 14px 40px; } h1 { font-size: 22px; } }",
 ].join('\n');
@@ -532,8 +531,11 @@ export function renderProviderPage({ id, report = null, card = null, usdPricing 
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     '<meta name="referrer" content="no-referrer">',
+    '<meta name="color-scheme" content="light dark">',
+    '<script>' + themeBootstrapScript() + '</script>',
     '<title>' + escapeText(tr('price.page.title', { provider: entry.title })) + '</title>',
     '<style>' + PAGE_CSS + '</style>',
+    '<noscript><style>.theme-selector{display:none!important}</style></noscript>',
     '</head>',
     '<body>',
     '<div class="pp-wrap">',
@@ -542,10 +544,11 @@ export function renderProviderPage({ id, report = null, card = null, usdPricing 
     '<p class="pp-lede">' + escapeText(entry.desc) + '</p>',
     lede === '' ? '' : '<p class="pp-meta">' + escapeText(lede) + '</p>',
     '<p class="pp-meta">' + escapeText(tr('price.page.generated', { time: timeText })) + (report?.home ? ' · ' + escapeText(tr('price.page.source', { home: report.home })) : '') + '</p>',
-    '<a class="pp-back" href="' + escapeText(backHref) + '">' + escapeText(tr('price.page.back')) + '</a>',
+    '<div class="pp-actions"><a class="pp-back" href="' + escapeText(backHref) + '">' + escapeText(tr('price.page.back')) + '</a>' + themeSelector(loc) + '</div>',
     sections.join(''),
     '<footer>' + escapeText(tr('price.page.footer')) + '</footer>',
     '</div>',
+    '<script>' + themeRuntimeScript() + '</script>',
     '</body>',
     '</html>',
   ].join('\n');

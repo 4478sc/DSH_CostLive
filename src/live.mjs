@@ -26,6 +26,7 @@ import { DEFAULT_LOCALE, MESSAGES, normalizeLocale, t } from './i18n.mjs';
 import { loadBilling } from './billing-config.mjs';
 import { normalizeBilling, shanghaiDay } from './billing.mjs';
 import { billingClientSource } from './billing-ui.mjs';
+import { themeBootstrapScript, themeRuntimeScript } from './theme.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -48,9 +49,9 @@ const LIVE_CSS = `
   body.live-body { padding-bottom: 152px; }
   .live-dock {
     position: fixed; right: 20px; bottom: 20px; z-index: 1000; width: 272px;
-    padding: 12px 14px 11px; background: rgba(255, 255, 255, .96);
+    padding: 12px 14px 11px; background: var(--dock-bg);
     border: 1px solid var(--line); border-radius: 14px;
-    box-shadow: 0 2px 6px rgba(16, 24, 40, .06), 0 16px 40px rgba(16, 24, 40, .14);
+    box-shadow: var(--dock-shadow);
     backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
     color: var(--text);
     font: 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
@@ -59,11 +60,11 @@ const LIVE_CSS = `
   .ld-head { display: flex; align-items: center; gap: 7px; }
   .ld-dot {
     flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
-    box-shadow: 0 0 0 3px rgba(15, 118, 110, .14); animation: ld-breathe 2.4s ease-in-out infinite;
+    box-shadow: 0 0 0 3px var(--accent-ring); animation: ld-breathe 2.4s ease-in-out infinite;
   }
   .ld-label { font-weight: 650; letter-spacing: .01em; }
   .ld-time { margin-left: auto; color: var(--muted); font: 11px/1.45 var(--mono); font-variant-numeric: tabular-nums; }
-  .ld-progress { height: 3px; margin: 9px 0 8px; border-radius: 999px; background: #edf0f4; overflow: hidden; }
+  .ld-progress { height: 3px; margin: 9px 0 8px; border-radius: 999px; background: var(--bg-bar); overflow: hidden; }
   .ld-progress i {
     display: block; width: 0; height: 100%; border-radius: 999px;
     background: var(--accent); transition: width .24s linear;
@@ -72,35 +73,35 @@ const LIVE_CSS = `
   .ld-metrics { margin-top: 7px; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.01em; white-space: pre-line; line-height: 1.5; }
   .ld-actions { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
   .ld-btn {
-    appearance: none; border: 1px solid var(--line); background: #f8fafc; color: var(--text);
+    appearance: none; border: 1px solid var(--line); background: var(--control-bg); color: var(--text);
     border-radius: 8px; padding: 4px 10px; font: inherit; font-size: 11.5px; cursor: pointer;
     transition: background .15s ease, border-color .15s ease;
   }
-  .ld-btn:hover { background: #eef2f6; border-color: #d5dbe4; }
+  .ld-btn:hover { background: var(--bg-subtle-hover); border-color: var(--control-border-hover); }
   .ld-btn:disabled { opacity: .55; cursor: default; }
   .ld-link { margin-left: auto; color: var(--accent); font-size: 11.5px; font-weight: 550; text-decoration: none; }
   .ld-link:hover { text-decoration: underline; }
   .ld-link[hidden] { display: none; }
   .ld-note { margin-top: 9px; padding: 7px 9px; border-radius: 8px; background: var(--warn-soft); color: var(--warn); font-size: 11px; line-height: 1.5; }
   .ld-note[hidden] { display: none !important; }
-  .ld-note.error { background: #fee4e2; color: #b42318; }
-  .live-dock[data-state="error"] .ld-dot { background: #d92d20; box-shadow: 0 0 0 3px rgba(217, 45, 32, .14); animation: none; }
-  .live-dock[data-state="error"] .ld-progress i { background: #d92d20; }
+  .ld-note.error { background: var(--bg-danger); color: var(--text-danger); }
+  .live-dock[data-state="error"] .ld-dot { background: var(--danger-dot); box-shadow: 0 0 0 3px var(--danger-ring); animation: none; }
+  .live-dock[data-state="error"] .ld-progress i { background: var(--danger-dot); }
   .live-dock[data-state="paused"] .ld-dot,
-  .live-dock[data-state="static"] .ld-dot { background: #98a2b3; box-shadow: none; animation: none; }
+  .live-dock[data-state="static"] .ld-dot { background: var(--paused-dot); box-shadow: none; animation: none; }
   .live-dock[data-state="paused"] .ld-progress i,
-  .live-dock[data-state="static"] .ld-progress i { background: #98a2b3; }
-  .live-dock[data-state="stale"] .ld-dot { background: #d97706; box-shadow: 0 0 0 3px rgba(217, 119, 6, .14); animation: none; }
-  .live-dock[data-state="stale"] .ld-progress i { background: #d97706; }
+  .live-dock[data-state="static"] .ld-progress i { background: var(--paused-dot); }
+  .live-dock[data-state="stale"] .ld-dot { background: var(--stale-dot); box-shadow: 0 0 0 3px var(--stale-ring); animation: none; }
+  .live-dock[data-state="stale"] .ld-progress i { background: var(--stale-dot); }
   .live-dock[data-state="loading"] .ld-dot { animation-duration: .8s; }
   .live-dock.ld-pulse { animation: ld-dock-pulse .9s ease-out; }
   .card.money.ld-flash { animation: ld-card-flash 1.6s ease-out; }
   @keyframes ld-breathe {
-    0%, 100% { box-shadow: 0 0 0 3px rgba(15, 118, 110, .14); }
-    50% { box-shadow: 0 0 0 5px rgba(15, 118, 110, .07); }
+    0%, 100% { box-shadow: 0 0 0 3px var(--accent-ring); }
+    50% { box-shadow: 0 0 0 5px var(--accent-ring-soft); }
   }
   @keyframes ld-dock-pulse { from { border-color: var(--accent); } to { border-color: var(--line); } }
-  @keyframes ld-card-flash { from { background: #ecfdf5; } to { background: var(--card); } }
+  @keyframes ld-card-flash { from { background: var(--flash-bg); } to { background: var(--card); } }
   @media (max-width: 640px) {
     body.live-body { padding-bottom: 196px; }
     .live-dock { left: 12px; right: 12px; bottom: 12px; width: auto; }
@@ -427,7 +428,8 @@ export function renderLiveDocument(options) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="light dark">
+<script>${themeBootstrapScript()}</script>
 <meta name="generator" content="dsh-cost live ${LIVE_VERSION}">
 <title>${escapeHtml(title ?? t(locale, 'app.title'))}</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f766e'/%3E%3Ctext x='16' y='22' font-family='sans-serif' font-size='16' font-weight='700' text-anchor='middle' fill='white'%3E%C2%A5%3C/text%3E%3C/svg%3E">
@@ -436,9 +438,10 @@ ${styles}${LIVE_CSS}</style>
 </head>
 <body class="live-body">
 ${bodyWithId}
-<noscript><div class="note warn">${escapeHtml(t(locale, 'noscript'))}</div></noscript>
+<noscript><style>.theme-selector{display:none!important}</style><div class="note warn">${escapeHtml(t(locale, 'noscript'))}</div></noscript>
 <script>window.__DSH_LIVE__ = ${scriptJson({ ...config, locale, messages: MESSAGES[locale] })};</script>
 <script>
+${themeRuntimeScript()}
 ${timeRangeRuntimeSource()}
 ${billingClientSource()}
 </script>
